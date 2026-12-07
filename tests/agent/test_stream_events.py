@@ -49,20 +49,18 @@ def test_run_agent_yields_answer_deltas_before_provider_stream_finishes() -> Non
     ):
         first = next(events)
 
-        # Then: answer text is observable before the stream finishes.
-        assert isinstance(first, AnswerDelta)
-        assert first.text == "Hel"
-        assert consumed == ["first"]
-
-        rest = list(events)
-    assert answer_text([first, *rest]) == "Hello"
-    assert isinstance(rest[-1], TurnCompleted)
-    assert events.outcome.status == "completed"
+    # Then: answer text is observable before the stream finishes.
+    assert first == AnswerDelta("Hel")
+    assert consumed == ["first"]
+    assert events.outcome.status == "closed"
 
 
 def test_run_agent_does_not_fabricate_reasoning_when_provider_omits_it() -> None:
-    # Given: a plain answer stream with no reasoning payload.
-    body = sse_body(sse_chunk({"content": "Hello"}, finish_reason="stop"))
+    # Given: a two-part answer stream with no reasoning payload.
+    body = sse_body(
+        sse_chunk({"content": "Hel"}),
+        sse_chunk({"content": "lo"}, finish_reason="stop"),
+    )
 
     # When: the agent consumes the provider stream.
     with (
@@ -76,6 +74,7 @@ def test_run_agent_does_not_fabricate_reasoning_when_provider_omits_it() -> None
     assert not any(isinstance(event, ReasoningSummary) for event in events)
     assert answer_text(events) == "Hello"
     assert events[-1] == TurnCompleted(produced_answer=True)
+    assert run.outcome.status == "completed"
 
 
 def test_run_agent_omits_tools_and_reasoning_effort_from_the_request_when_unset() -> (

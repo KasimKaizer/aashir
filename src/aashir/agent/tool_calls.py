@@ -39,7 +39,7 @@ def _execute_tool_calls(
         tool_calls: Calls assembled from the provider's streamed response.
         history: Conversation history to append tool results to.
         argument_byte_cap: Largest accepted tool argument size in UTF-8 bytes.
-        should_stop: Optional cancellation check after each call announcement.
+        should_stop: Optional cancellation check before validation and execution.
 
     Yields:
         A start event and, for a call that finishes with a known result, a
@@ -64,6 +64,15 @@ def _execute_tool_calls(
             content = "error: incomplete tool call in response"
         elif tool_call.call_id in seen_call_ids:
             content = "error: duplicate tool call id in response"
+        elif type(catalog).execute is ToolCatalog.execute:
+            prepared = catalog._prepare_execution(
+                tool_call.name,
+                tool_call.arguments,
+                argument_byte_cap,
+            )
+            if should_stop is not None and should_stop():
+                return
+            content = prepared if isinstance(prepared, str) else prepared()
         else:
             content = catalog.execute(
                 tool_call.name,

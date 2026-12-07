@@ -10,17 +10,19 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import monotonic, sleep
+from types import FrameType
 from typing import Final, override
 
 import httpx2
 import pytest
 from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue, field_validator
 
 from aashir.agent import (
     AgentEvent,
     AgentRequest,
+    AgentRun,
     AnswerDelta,
     ProviderError,
     ToolCallReceived,
@@ -872,6 +874,76 @@ def test_interrupted_tool_blocks_conflicting_work() -> None:
     assert run.outcome.blocks_conflicting_work
 
 
+@pytest.mark.parametrize(
+    ("operation", "status"), [("cancel", "cancelled"), ("close", "closed")]
+)
+def test_stop_during_validation_stops_the_unstarted_tool(
+    operation: str,
+    status: str,
+) -> None:
+    # Given: tool arguments whose validator pauses before admitting execution.
+    validating = threading.Event()
+    release = threading.Event()
+    effects: list[str] = []
+
+    # The class name determines provider-visible $defs and $ref keys.
+    class PausedQuery(HandbookQuery):
+        @field_validator("topic")
+        @classmethod
+        def pause_validation(cls, topic: str) -> str:
+            validating.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("the test did not release validation")
+            return topic
+
+    def execute(arguments: PausedQuery) -> str:
+        effects.append(arguments.topic)
+        return "done"
+
+    tool = ToolDefinition("retrieve_handbook", "Look up a fact.", PausedQuery, execute)
+    call = tool_call(0, "call_handbook", tool.name, '{"topic":"advising"}')
+    body = sse_body(sse_chunk({"tool_calls": [call]}, finish_reason="tool_calls"))
+    client = make_openai_client(httpx2.ByteStream(body))
+    request = AgentRequest("advisor-model", [], ToolCatalog((tool,)))
+
+    with client, run_agent(client, request) as run, ThreadPoolExecutor(2) as workers:
+        next(run)
+        iteration = workers.submit(next, run, None)
+        try:
+            assert validating.wait(timeout=5)
+
+            # When: the caller stops the run during validation.
+            closer = None
+            if operation == "cancel":
+                run.cancel()
+            else:
+                closer = workers.submit(run.close)
+                _wait_until_closing(run)
+        finally:
+            release.set()
+        result = iteration.result(timeout=5)
+        if closer is not None:
+            closer.result(timeout=5)
+
+    # Then: the executor never starts and the run records the selected stop.
+    assert effects == []
+    assert result is None
+    assert run.outcome.status == status
+
+
+def _wait_until_closing(run: AgentRun) -> None:
+    """Wait for close to reject new iteration while a worker owns the run."""
+    deadline = monotonic() + 4
+    while monotonic() < deadline:
+        try:
+            next(run)
+        except StopIteration:
+            return
+        except ValueError:
+            sleep(0.001)
+    raise TimeoutError("close did not stop further iteration")
+
+
 def test_close_from_another_thread_waits_for_the_running_tool() -> None:
     # Given: a handbook tool that blocks until this test releases it.
     started = threading.Event()
@@ -920,19 +992,7 @@ def test_close_from_another_thread_waits_for_the_running_tool() -> None:
 
             # When: another thread closes the run while the tool is running.
             closer = workers.submit(run.close)
-            deadline = monotonic() + 4
-            while True:
-                try:
-                    next(run)
-                except StopIteration:
-                    break
-                except ValueError:
-                    # Until close takes effect, the active iteration rejects a second reader.
-                    if monotonic() >= deadline:
-                        raise TimeoutError(
-                            "close did not stop further iteration"
-                        ) from None
-                    sleep(0.001)
+            _wait_until_closing(run)
             close_waited = not closer.done()
         finally:
             release.set()
@@ -950,22 +1010,88 @@ def test_close_from_another_thread_waits_for_the_running_tool() -> None:
     assert run.outcome.status == "closed"
 
 
-def test_close_releases_a_provider_read_before_waiting_for_iteration() -> None:
-    # Given: a response whose read is blocked until its transport closes.
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a thread-directed SIGINT")
+def test_interrupted_close_waits_for_the_running_tool() -> None:
+    # Given: a synchronous tool parked before its mutation completes.
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    interrupt_seen = threading.Event()
+    main_thread = threading.get_ident()
+
+    def execute(_arguments: HandbookQuery) -> str:
+        started.set()
+        if not release.wait(timeout=5):
+            raise TimeoutError("the test did not release the tool")
+        finished.set()
+        return "done"
+
+    tool = ToolDefinition(
+        "retrieve_handbook", "Look up a fact.", HandbookQuery, execute
+    )
+    call = tool_call(0, "call_handbook", tool.name, '{"topic":"advising"}')
+    body = sse_body(sse_chunk({"tool_calls": [call]}, finish_reason="tool_calls"))
+    client = make_openai_client(httpx2.ByteStream(body))
+    request = AgentRequest("advisor-model", [], ToolCatalog((tool,)))
+
+    def receive_interrupt(_signal: int, _frame: FrameType | None) -> None:
+        interrupt_seen.set()
+        raise KeyboardInterrupt
+
+    def interrupt_close(run: AgentRun) -> None:
+        _wait_until_closing(run)
+        signal.pthread_kill(main_thread, signal.SIGINT)
+        if not interrupt_seen.wait(timeout=5):
+            raise TimeoutError("close did not receive SIGINT")
+        release.set()
+
+    with client, run_agent(client, request) as run, ThreadPoolExecutor(2) as workers:
+        next(run)
+        iteration = workers.submit(next, run)
+        previous_handler = signal.signal(signal.SIGINT, receive_interrupt)
+        try:
+            assert started.wait(timeout=5)
+            sender = workers.submit(interrupt_close, run)
+
+            # When: SIGINT arrives while close is waiting for the active tool.
+            with pytest.raises(KeyboardInterrupt):
+                run.close()
+            finished_before_interrupt_returned = finished.is_set()
+            outcome = run.outcome
+            sender.result(timeout=5)
+        finally:
+            release.set()
+            signal.signal(signal.SIGINT, previous_handler)
+        iteration.result(timeout=5)
+
+    # Then: close restores the interrupt only after the known tool outcome.
+    assert finished_before_interrupt_returned
+    assert outcome.status == "closed"
+
+
+@pytest.mark.parametrize(("late_read_error",), [(False,), (True,)])
+def test_close_finishes_even_if_the_transport_read_stays_blocked(
+    late_read_error: bool,
+) -> None:
+    # Given: a response whose transport close cannot release a blocked read.
     reading = threading.Event()
     release = threading.Event()
+    closed = threading.Event()
 
     class BlockedResponse(httpx2.SyncByteStream):
         @override
         def __iter__(self) -> Iterator[bytes]:
             yield sse_chunk({"content": "Partial"})
             reading.set()
-            release.wait(timeout=5)
-            raise httpx2.ReadError("stream is closed")
+            if not release.wait(timeout=5):
+                raise TimeoutError("the test did not release the read")
+            if late_read_error:
+                raise httpx2.ReadError("provider read failed")
+            yield sse_body(sse_chunk({"content": "Late"}, finish_reason="stop"))
 
         @override
         def close(self) -> None:
-            release.set()
+            closed.set()
 
     client = make_openai_client(BlockedResponse())
     request = AgentRequest("advisor-model", [])
@@ -976,14 +1102,20 @@ def test_close_releases_a_provider_read_before_waiting_for_iteration() -> None:
         try:
             assert reading.wait(timeout=5)
             workers.submit(run.close).result(timeout=2)
+            closed_while_reading = closed.is_set() and not iteration.done()
         finally:
             release.set()
-        events = iteration.result(timeout=5)
+        read_error = iteration.exception(timeout=5)
 
-    # Then: close releases the response and records a known stop.
-    assert events == [AnswerDelta("Partial")]
+    # Then: close releases the response, and a late read delivers no new events.
+    assert closed_while_reading
     assert run.outcome.status == "closed"
     assert not run.outcome.blocks_conflicting_work
+    if late_read_error:
+        assert isinstance(read_error, ProviderError)
+        assert read_error.category == "provider_unavailable"
+    else:
+        assert iteration.result() == [AnswerDelta("Partial")]
 
 
 def test_outcome_is_unavailable_before_close() -> None:

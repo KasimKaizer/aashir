@@ -37,20 +37,27 @@ class _ResponseBody(SyncByteStream):
         assert isinstance(body, SyncByteStream)
         self._body = body
         self._close_lock = threading.Lock()
-        self._closed = response.is_closed
+        self._closed = threading.Event()
+        if response.is_closed:
+            self._closed.set()
         self._close_error: BaseException | None = None
         response.stream = self
 
     @override
     def __iter__(self) -> Iterator[bytes]:
-        return iter(self._body)
+        body = iter(self._body)
+        while not self._closed.is_set():
+            chunk = next(body, None)
+            if chunk is None or self._closed.is_set():
+                return
+            yield chunk
 
     @override
     def close(self) -> None:
         with self._close_lock:
-            if self._closed:
+            if self._closed.is_set():
                 return
-            self._closed = True
+            self._closed.set()
             try:
                 self._body.close()
             except BaseException as error:

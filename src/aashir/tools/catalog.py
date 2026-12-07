@@ -1,8 +1,9 @@
 """Caller-selected tool sets and the one dispatcher that runs them."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from types import MappingProxyType
 from typing import Final, Protocol
 
@@ -11,6 +12,7 @@ from openai.types.chat.chat_completion_tool_union_param import (
 )
 from pydantic import BaseModel
 
+from aashir.tools.base import ToolDefinition
 from aashir.tools.errors import ToolCatalogError
 
 DEFAULT_TOOL_ARGUMENT_BYTE_CAP: Final = 1_048_576
@@ -128,6 +130,13 @@ class ToolCatalog:
             UncertainToolEffect: The selected executor started and then raised.
                 This call does not retry it.
         """
+        prepared = self._prepare_execution(tool_name, raw_arguments, argument_byte_cap)
+        return prepared if isinstance(prepared, str) else prepared()
+
+    def _prepare_execution(
+        self, tool_name: str, raw_arguments: str, argument_byte_cap: int
+    ) -> str | Callable[[], str]:
+        """Resolve and validate a call before admitting its executor."""
         definition = self._by_name.get(tool_name)
         if definition is None:
             return "error: unknown tool called"
@@ -136,4 +145,10 @@ class ToolCatalog:
         if argument_byte_count > argument_byte_cap:
             return f"error: tool arguments exceed the {argument_byte_cap}-byte limit"
 
-        return definition.execute_json(raw_arguments)
+        if (
+            isinstance(definition, ToolDefinition)
+            and type(definition).execute_json is ToolDefinition.execute_json
+        ):
+            return definition._prepare_execution(raw_arguments)
+        # A custom implementation owns validation and execution as one operation.
+        return partial(definition.execute_json, raw_arguments)

@@ -80,18 +80,25 @@ class ToolDefinition[ArgumentsT: BaseModel]:
                 original exception is preserved as ``__cause__`` and is not
                 included in this error's text.
         """
+        prepared = self._prepare_execution(raw_arguments)
+        return prepared if isinstance(prepared, str) else prepared()
+
+    def _prepare_execution(self, raw_arguments: str) -> str | Callable[[], str]:
+        """Validate arguments before handing an executor back for admission."""
         try:
             arguments = self.arguments_model.model_validate_json(raw_arguments)
         except ValidationError as error:
             return self.validation_error_formatter(error)
 
-        # TODO: Add permission hook here; advertised tools are not authorization.
-        # TODO: Enforce workspace containment in the filesystem-tool boundary.
-        try:
-            return self.execute(arguments)
-        except Exception as error:
-            # Any exception after the callback starts can follow an effect that
-            # already happened. Keep that exception as the private cause and do
-            # not turn it into a model-visible error string.
-            _LOGGER.exception("tool %s failed unexpectedly", self.name)
-            raise UncertainToolEffect(tool_name=self.name) from error
+        def execute() -> str:
+            # TODO: Add permission hook here; advertised tools are not authorization.
+            # TODO: Enforce workspace containment in the filesystem-tool boundary.
+            try:
+                return self.execute(arguments)
+            except Exception as error:
+                # A callback exception can follow an effect. Keep the original
+                # error off the model-visible tool results.
+                _LOGGER.exception("tool %s failed unexpectedly", self.name)
+                raise UncertainToolEffect(tool_name=self.name) from error
+
+        return execute

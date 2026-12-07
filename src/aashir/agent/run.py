@@ -2,12 +2,12 @@
 
 import json
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import suppress
 from types import TracebackType
 from typing import Self
 
-from openai import APIConnectionError, APIError, OpenAI
+from openai import APIError, OpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
 from aashir.agent.contracts import (
@@ -99,21 +99,30 @@ class AgentRun:
             if self._iteration_thread is not None:
                 raise ValueError("agent run is already being iterated")
             self._iteration_thread = threading.current_thread()
+        event: AgentEvent | None = None
         try:
             event = next(self._iterator)
         except StopIteration:
             raise
         except BaseException as error:
-            self._failure = error
+            with self._condition:
+                self._failure = error
             raise
-        else:
-            if isinstance(event, AnswerDelta) and event.text:
-                self._produced_answer = True
-            return event
         finally:
             with self._condition:
+                closed_during_read = self._outcome is not None
+                if (
+                    not closed_during_read
+                    and isinstance(event, AnswerDelta)
+                    and event.text
+                ):
+                    self._produced_answer = True
                 self._iteration_thread = None
                 self._condition.notify_all()
+        if closed_during_read:
+            self._iterator.close()
+            raise StopIteration
+        return event
 
     @property
     def outcome(self) -> AgentRunOutcome:
@@ -142,47 +151,74 @@ class AgentRun:
         A second call does nothing. The supplied provider client stays open.
         A tool already running on the iterating thread is not abandoned: close
         from another thread waits until that thread leaves the current event.
-        Close releases an active provider response before waiting for its reader.
+        Close releases an active provider response. A read already in progress
+        finishes on its own thread and still reports any provider error there.
 
         Raises:
             RuntimeError: If invoked from inside the run's active iteration.
+            KeyboardInterrupt: If interrupted while waiting for a tool, after
+                that tool finishes.
             BaseException: If closing the response stream fails. The outcome
                 records the cleanup failure as ``indeterminate``.
         """
         caller = threading.current_thread()
-        with self._condition:
-            if self._iteration_thread is caller:
-                raise RuntimeError("cannot close an agent run during its own iteration")
-            if self._close_thread is caller:
-                return
-            self._condition.wait_for(lambda: self._close_thread is None)
-            if self._outcome is not None:
-                return
-            self._close_thread = caller
-            self._closing = True
-
+        owns_close = False
         try:
             with self._condition:
-                self._condition.wait_for(
+                if self._iteration_thread is caller:
+                    raise RuntimeError(
+                        "cannot close an agent run during its own iteration"
+                    )
+                if self._close_thread is caller:
+                    return
+                interruption = self._wait_for_close(lambda: self._close_thread is None)
+                if self._outcome is not None:
+                    if interruption is not None:
+                        raise interruption
+                    return
+                owns_close = True
+                self._close_thread = caller
+                self._closing = True
+                waiting_interrupt = self._wait_for_close(
                     lambda: self._response is not None or self._iteration_thread is None
                 )
+                interruption = interruption or waiting_interrupt
                 response = self._response
             if response is not None:
                 response.close()
+                self._cleanup_error = response.close_error
             with self._condition:
-                self._condition.wait_for(lambda: self._iteration_thread is None)
-            try:
-                self._iterator.close()
-            except BaseException as error:
-                self._cleanup_error = error
-            with self._condition:
-                self._outcome = self._final_outcome()
+                reader_active = self._iteration_thread is not None
+                if reader_active:
+                    # Some transports leave the read blocked until its timeout.
+                    # The reader disposes the generator when that read returns.
+                    self._outcome = self._final_outcome()
+            if not reader_active:
+                try:
+                    self._iterator.close()
+                except BaseException as error:
+                    self._cleanup_error = error
+                with self._condition:
+                    self._outcome = self._final_outcome()
         finally:
-            with self._condition:
-                self._close_thread = None
-                self._condition.notify_all()
+            if owns_close:
+                with self._condition:
+                    self._close_thread = None
+                    self._condition.notify_all()
+        if interruption is not None:
+            raise interruption
         if self._cleanup_error is not None:
             raise self._cleanup_error
+
+    def _wait_for_close(self, ready: Callable[[], bool]) -> KeyboardInterrupt | None:
+        """Wait under the condition lock and defer SIGINT until cleanup is safe."""
+        interruption: KeyboardInterrupt | None = None
+        while not ready():
+            try:
+                self._condition.wait()
+            except KeyboardInterrupt as error:
+                interruption = interruption or error
+        return interruption
 
     def _final_outcome(self) -> AgentRunOutcome:
         failure = self._failure
@@ -221,11 +257,6 @@ class AgentRun:
             if self._should_stop():
                 return None
             return (yield from _stream_completion(stream))
-        except APIConnectionError:
-            with self._condition:
-                if self._closing:
-                    return None
-            raise
         finally:
             stream.close()
             self._cleanup_error = response.close_error
