@@ -1,6 +1,6 @@
 """Tool-call state and execution within an agent turn."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from openai.types.chat import ChatCompletionMessageParam
@@ -23,6 +23,8 @@ def _execute_tool_calls(
     tool_calls: tuple[_ToolCallAccumulator, ...],
     history: list[ChatCompletionMessageParam],
     argument_byte_cap: int,
+    *,
+    should_stop: Callable[[], bool] | None = None,
 ) -> Iterator[AgentEvent]:
     """Process tool calls in order and append each known result to history.
 
@@ -37,6 +39,7 @@ def _execute_tool_calls(
         tool_calls: Calls assembled from the provider's streamed response.
         history: Conversation history to append tool results to.
         argument_byte_cap: Largest accepted tool argument size in UTF-8 bytes.
+        should_stop: Optional cancellation check after each call announcement.
 
     Yields:
         A start event and, for a call that finishes with a known result, a
@@ -53,6 +56,8 @@ def _execute_tool_calls(
             name=tool_call.name,
             arguments=tool_call.arguments,
         )
+        if should_stop is not None and should_stop():
+            return
         # TODO: Verify how supported providers handle missing or duplicate tool-call IDs.
         # Adjust follow-up handling if any provider rejects this history.
         if not tool_call.call_id or not tool_call.name or not tool_call.arguments:

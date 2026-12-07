@@ -34,6 +34,7 @@ from aashir.settings import (
 from aashir.tools import ToolCatalog, edit_file, read_file, write_file
 
 _DEFAULT_SYSTEM_PROMPT: Final = "You are a helpful assistant."
+_CLI_APPLICATION_ID: Final = "aashir.cli"
 _CLI_TOOLS: Final = ToolCatalog((read_file, write_file, edit_file))
 
 
@@ -148,10 +149,10 @@ def _read_system_prompt(prompt_file: Path | None) -> str:
 
 
 def _configure_request(settings: Settings, user_prompt: str) -> AgentRequest:
-    """Build the request for an agent run from validated settings.
+    """Select the CLI's prompt, tools, and run limits.
 
     Returns:
-        The agent request assembled from the prompt and settings.
+        A request carrying the CLI's application id and built-in file catalog.
     """
     message_history: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": _read_system_prompt(settings.system_prompt_file)},
@@ -161,6 +162,7 @@ def _configure_request(settings: Settings, user_prompt: str) -> AgentRequest:
     return AgentRequest(
         model=settings.model,
         messages=message_history,
+        application_id=_CLI_APPLICATION_ID,
         tools=_CLI_TOOLS,
         reasoning_effort=settings.reasoning_effort,
         tool_argument_byte_cap=settings.tool_argument_byte_cap,
@@ -216,7 +218,8 @@ def main() -> None:
         base_url=str(settings.base_url),
     ) as client:
         try:
-            _render_events(run_agent(client, request))
+            with run_agent(client, request) as run:
+                _render_events(run)
         except ProviderError as error:
             print(f"error: {error.category}: {error}", file=sys.stderr)
             raise SystemExit(1) from None

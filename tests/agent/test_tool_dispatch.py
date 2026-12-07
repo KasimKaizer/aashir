@@ -134,7 +134,12 @@ def test_agent_request_rejects_a_non_positive_tool_argument_byte_cap(cap: int) -
     # Given: a cap that would reject every tool call.
     # When: the request is built.
     with pytest.raises(ValueError) as error:
-        AgentRequest(model="test-model", messages=[], tool_argument_byte_cap=cap)
+        AgentRequest(
+            model="test-model",
+            messages=[],
+            application_id="test-application",
+            tool_argument_byte_cap=cap,
+        )
 
     # Then: the request is refused instead of silently disabling every tool.
     assert str(error.value) == f"tool_argument_byte_cap must be positive, got {cap}"
@@ -156,8 +161,8 @@ def test_run_agent_enforces_the_requests_tool_argument_byte_cap(
     request = replace(make_agent_request(with_tools=True), tool_argument_byte_cap=1)
 
     # When: the public agent loop dispatches the provider's tool call.
-    with client:
-        events = list(run_agent(client, request))
+    with client, run_agent(client, request) as run:
+        events = list(run)
 
     # Then: dispatch rejects the call before writing the file.
     results = [event for event in events if isinstance(event, ToolResult)]

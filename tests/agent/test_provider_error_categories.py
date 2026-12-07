@@ -43,21 +43,18 @@ def test_run_agent_normalizes_provider_error_categories(
     if provider_code is not None:
         error_payload["code"] = provider_code
     body = sse_body(sse_chunk({}, error=error_payload))
+    # When: the consumer iterates the provider stream.
     with (
         make_openai_client(httpx2.ByteStream(body)) as client,
         pytest.raises(ProviderError) as error,
+        run_agent(client, make_agent_request()) as run,
     ):
-        events = run_agent(
-            client,
-            make_agent_request(),
-        )
-
-        # When: the consumer iterates the provider stream.
-        list(events)
+        list(run)
 
     # Then: the normalized error retains its category and provider type.
     assert error.value.category == expected_category
     assert error.value.error_type == provider_type
+    assert run.outcome.error is error.value
 
 
 @pytest.mark.parametrize(
@@ -84,13 +81,12 @@ def test_run_agent_normalizes_sdk_status_error_classes(
     )
 
     # When: the agent attempts the provider request.
-    with make_failing_openai_client(error) as client:
-        events = run_agent(
-            client,
-            make_agent_request(),
-        )
-        with pytest.raises(ProviderError) as raised:
-            list(events)
+    with (
+        make_failing_openai_client(error) as client,
+        pytest.raises(ProviderError) as raised,
+        run_agent(client, make_agent_request()) as run,
+    ):
+        list(run)
 
     # Then: the error is normalized with its message and cause preserved.
     assert raised.value.category == expected_category
@@ -111,12 +107,9 @@ def test_run_agent_normalizes_sdk_connection_error_classes(
     with (
         make_failing_openai_client(error) as client,
         pytest.raises(ProviderError) as raised,
+        run_agent(client, make_agent_request()) as run,
     ):
-        events = run_agent(
-            client,
-            make_agent_request(),
-        )
-        list(events)
+        list(run)
 
     # Then: the error is normalized with its message and cause preserved.
     assert raised.value.category == "provider_unavailable"

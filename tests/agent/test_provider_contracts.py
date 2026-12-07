@@ -49,11 +49,13 @@ def test_run_agent_rejects_tool_calls_without_a_tool_calls_finish_reason(
     with (
         make_openai_client(httpx2.ByteStream(body)) as client,
         pytest.raises(ProviderError) as error,
+        run_agent(client, make_agent_request(with_tools=True)) as run,
     ):
-        events.extend(run_agent(client, make_agent_request(with_tools=True)))
+        events.extend(run)
 
     # Then: the call is rejected before it is announced or executed.
     assert error.value.category == expected_category
+    assert run.outcome.status == "failed"
     assert not output_path.exists()
     assert not any(
         isinstance(event, (ToolCallReceived, ToolResult, TurnCompleted))
@@ -101,8 +103,11 @@ def test_run_agent_normalizes_documented_raw_reasoning_fields(
     )
 
     # When: the agent parses the provider chunk.
-    with make_openai_client(httpx2.ByteStream(body)) as client:
-        events = list(run_agent(client, make_agent_request()))
+    with (
+        make_openai_client(httpx2.ByteStream(body)) as client,
+        run_agent(client, make_agent_request()) as run,
+    ):
+        events = list(run)
 
     # Then: one reasoning delta is emitted and answer text stays separate.
     assert [event.text for event in events if isinstance(event, ReasoningDelta)] == [

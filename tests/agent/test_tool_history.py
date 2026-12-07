@@ -115,13 +115,15 @@ def test_run_agent_does_not_change_the_callers_message_list(
     request = AgentRequest(
         model="test-model",
         messages=initial_messages,
+        application_id="test-application",
         tools=ToolCatalog((read_file, write_file, edit_file)),
     )
     client, _ = make_round_trip_client(first_turn)
 
     # When: the agent runs a tool round trip with it.
-    with client:
-        list(run_agent(client, request))
+    with client, run_agent(client, request) as run:
+        list(run)
 
     # Then: the caller's list is untouched.
     assert initial_messages == [{"role": "user", "content": "use a tool"}]
+    assert run.outcome.status == "completed"

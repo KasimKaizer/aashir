@@ -1,10 +1,13 @@
 """Provider stream parsing and event conversion."""
 
+import threading
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass
+from typing import override
 
-from openai import OpenAI, omit
-from openai.types.chat import ChatCompletionMessageParam
+from httpx2 import Response, SyncByteStream
+from openai import OpenAI, Stream, omit
+from openai.types.chat import ChatCompletionChunk, ChatCompletionMessageParam
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
 
 from aashir.agent.contracts import (
@@ -14,7 +17,6 @@ from aashir.agent.contracts import (
     ReasoningDelta,
     ReasoningSummary,
 )
-from aashir.agent.provider_errors import ProviderError
 from aashir.agent.tool_calls import _ToolCallAccumulator
 
 
@@ -25,6 +27,42 @@ class _StreamedCompletion:
     content: str | None
     finish_reason: str | None
     tool_calls: tuple[_ToolCallAccumulator, ...]
+
+
+class _ResponseBody(SyncByteStream):
+    """Coordinate SDK and run cleanup of one synchronous response body."""
+
+    def __init__(self, response: Response) -> None:
+        body = response.stream
+        assert isinstance(body, SyncByteStream)
+        self._body = body
+        self._close_lock = threading.Lock()
+        self._closed = response.is_closed
+        self._close_error: BaseException | None = None
+        response.stream = self
+
+    @override
+    def __iter__(self) -> Iterator[bytes]:
+        return iter(self._body)
+
+    @override
+    def close(self) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._body.close()
+            except BaseException as error:
+                # The SDK closes from a finally block. Report cleanup at the run
+                # boundary so it cannot replace a provider or caller exception.
+                self._close_error = error
+
+    @property
+    def close_error(self) -> BaseException | None:
+        """Wait for any concurrent close and return its recorded failure."""
+        with self._close_lock:
+            return self._close_error
 
 
 def _events_from_delta(delta: ChoiceDelta) -> Iterator[AgentEvent]:
@@ -70,38 +108,13 @@ def _events_from_delta(delta: ChoiceDelta) -> Iterator[AgentEvent]:
                 continue
 
 
-def _stream_completion(
+def _open_completion(
     client: OpenAI,
     request: AgentRequest,
     history: list[ChatCompletionMessageParam],
-) -> Generator[AgentEvent, None, _StreamedCompletion]:
-    """Yield events live, then return the assembled fields for the agent loop.
-
-    Args:
-        client: OpenAI client used to request the model completion.
-        request: Model settings and optional tools for the completion.
-        history: Conversation messages sent with the request.
-
-    Yields:
-        Answer, reasoning, and tool-related events from provider chunks.
-
-    Returns:
-        The assembled completion after the stream ends.
-
-    Raises:
-        ProviderError: If the provider stream contains no completion choices.
-
-    `run_agent` uses `yield from` to forward these events and receive the
-    `_StreamedCompletion` returned when this stream ends. SDK errors propagate for
-    normalization by `run_agent`.
-    """
-
-    tool_calls: dict[int, _ToolCallAccumulator] = {}
-    answer_parts: list[str] = []
-    has_choice = False
-    finish_reason: str | None = None
-
-    with client.chat.completions.create(
+) -> Stream[ChatCompletionChunk]:
+    """Open the response for one model round."""
+    return client.chat.completions.create(
         model=request.model,
         messages=history,
         stream=True,
@@ -110,37 +123,56 @@ def _stream_completion(
         ),
         # The API rejects an empty tools list, so an empty catalog is left out.
         tools=request.tools.provider_tools() or omit,
-    ) as stream:
-        for event in stream:
-            if not event.choices:
-                continue
+    )
 
-            has_choice = True
-            choice = event.choices[0]
-            if choice.finish_reason is not None:
-                finish_reason = choice.finish_reason
-            delta = choice.delta
-            if delta.content:
-                answer_parts.append(delta.content)
-            yield from _events_from_delta(delta)
 
-            for tool_call_delta in delta.tool_calls or []:
-                accumulator = tool_calls.setdefault(
-                    tool_call_delta.index, _ToolCallAccumulator()
-                )
-                if tool_call_delta.id and not accumulator.call_id:
-                    accumulator.call_id = tool_call_delta.id
-                if tool_call_delta.function:
-                    if tool_call_delta.function.name and not accumulator.name:
-                        accumulator.name = tool_call_delta.function.name
-                    if tool_call_delta.function.arguments:
-                        accumulator.arguments += tool_call_delta.function.arguments
+def _stream_completion(
+    stream: Stream[ChatCompletionChunk],
+) -> Generator[AgentEvent, None, _StreamedCompletion | None]:
+    """Yield events live, then assemble the completion for the agent loop.
+
+    Args:
+        stream: Open provider response owned by the agent run.
+
+    Yields:
+        Answer, reasoning, and tool-related events from provider chunks.
+
+    Returns:
+        The assembled completion, or None if the provider sent no choices.
+    """
+
+    tool_calls: dict[int, _ToolCallAccumulator] = {}
+    answer_parts: list[str] = []
+    has_choice = False
+    finish_reason: str | None = None
+
+    for event in stream:
+        if not event.choices:
+            continue
+
+        has_choice = True
+        choice = event.choices[0]
+        if choice.finish_reason is not None:
+            finish_reason = choice.finish_reason
+        delta = choice.delta
+        if delta.content:
+            answer_parts.append(delta.content)
+        yield from _events_from_delta(delta)
+
+        for tool_call_delta in delta.tool_calls or []:
+            accumulator = tool_calls.setdefault(
+                tool_call_delta.index, _ToolCallAccumulator()
+            )
+            if tool_call_delta.id and not accumulator.call_id:
+                accumulator.call_id = tool_call_delta.id
+            if tool_call_delta.function:
+                if tool_call_delta.function.name and not accumulator.name:
+                    accumulator.name = tool_call_delta.function.name
+                if tool_call_delta.function.arguments:
+                    accumulator.arguments += tool_call_delta.function.arguments
 
     if not has_choice:
-        raise ProviderError(
-            category="protocol",
-            message="provider stream contained no completion choices",
-        )
+        return None
 
     return _StreamedCompletion(
         content="".join(answer_parts) or None,

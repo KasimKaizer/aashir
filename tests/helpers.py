@@ -91,11 +91,13 @@ def make_agent_request(
     *,
     with_tools: bool = False,
     reasoning_effort: ChatCompletionReasoningEffort = None,
+    application_id: str = "test-application",
 ) -> AgentRequest:
-    """Build a one-message request, selecting the file tools on demand."""
+    """Build a one-message request for a named test application."""
     return AgentRequest(
         model="test-model",
         messages=[{"role": "user", "content": "hi"}],
+        application_id=application_id,
         tools=ToolCatalog((read_file, write_file, edit_file))
         if with_tools
         else ToolCatalog(),
@@ -163,8 +165,8 @@ def run_tool_round_trip(first_turn: bytes) -> ToolRoundTrip:
         The agent's events and every request the provider received.
     """
     client, requests = make_round_trip_client(first_turn)
-    with client:
-        events = list(run_agent(client, make_agent_request(with_tools=True)))
+    with client, run_agent(client, make_agent_request(with_tools=True)) as run:
+        events = list(run)
     return ToolRoundTrip(events=events, requests=requests)
 
 

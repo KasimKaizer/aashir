@@ -43,8 +43,10 @@ def test_run_agent_yields_answer_deltas_before_provider_stream_finishes() -> Non
             yield sse_body()
 
     # When: the consumer pulls only the first event.
-    with make_openai_client(StreamingBody()) as client:
-        events = run_agent(client, make_agent_request())
+    with (
+        make_openai_client(StreamingBody()) as client,
+        run_agent(client, make_agent_request()) as events,
+    ):
         first = next(events)
 
         # Then: answer text is observable before the stream finishes.
@@ -55,6 +57,7 @@ def test_run_agent_yields_answer_deltas_before_provider_stream_finishes() -> Non
         rest = list(events)
     assert answer_text([first, *rest]) == "Hello"
     assert isinstance(rest[-1], TurnCompleted)
+    assert events.outcome.status == "completed"
 
 
 def test_run_agent_does_not_fabricate_reasoning_when_provider_omits_it() -> None:
@@ -62,8 +65,11 @@ def test_run_agent_does_not_fabricate_reasoning_when_provider_omits_it() -> None
     body = sse_body(sse_chunk({"content": "Hello"}, finish_reason="stop"))
 
     # When: the agent consumes the provider stream.
-    with make_openai_client(httpx2.ByteStream(body)) as client:
-        events = list(run_agent(client, make_agent_request()))
+    with (
+        make_openai_client(httpx2.ByteStream(body)) as client,
+        run_agent(client, make_agent_request()) as run,
+    ):
+        events = list(run)
 
     # Then: no reasoning events are invented and the answer is preserved.
     assert not any(isinstance(event, ReasoningDelta) for event in events)
@@ -81,8 +87,8 @@ def test_run_agent_omits_tools_and_reasoning_effort_from_the_request_when_unset(
     )
 
     # When: the agent sends it to the provider.
-    with client:
-        list(run_agent(client, make_agent_request()))
+    with client, run_agent(client, make_agent_request()) as run:
+        list(run)
 
     # Then: the provider request carries neither field.
     payload = json.loads(requests[0].content)
@@ -105,8 +111,9 @@ def test_run_agent_yields_partial_deltas_then_raises_normalized_provider_error()
     with (
         make_openai_client(httpx2.ByteStream(body)) as client,
         pytest.raises(ProviderError, match="stream failed") as error,
+        run_agent(client, make_agent_request()) as run,
     ):
-        seen.extend(run_agent(client, make_agent_request()))
+        seen.extend(run)
 
     # Then: provider context and already-yielded output survive normalization.
     assert error.value.category == "provider_unavailable"
@@ -125,8 +132,11 @@ def test_run_agent_reports_that_a_turn_without_answer_text_produced_none() -> No
     )
 
     # When: the agent consumes it.
-    with make_openai_client(httpx2.ByteStream(body)) as client:
-        events = list(run_agent(client, make_agent_request()))
+    with (
+        make_openai_client(httpx2.ByteStream(body)) as client,
+        run_agent(client, make_agent_request()) as run,
+    ):
+        events = list(run)
 
     # Then: the turn still completes, and says it produced no answer.
     assert events[-1] == TurnCompleted(produced_answer=False)
@@ -145,8 +155,8 @@ def test_run_agent_counts_answer_text_from_an_earlier_round() -> None:
     client, _requests = make_round_trip_client(first_round, empty_final_round)
 
     # When: the agent runs both rounds.
-    with client:
-        events = list(run_agent(client, make_agent_request(with_tools=True)))
+    with client, run_agent(client, make_agent_request(with_tools=True)) as run:
+        events = list(run)
 
     # Then: the run produced an answer even though its last round did not.
     assert events[-1] == TurnCompleted(produced_answer=True)
@@ -161,8 +171,9 @@ def test_run_agent_normalizes_a_stream_event_that_is_not_json() -> None:
     with (
         make_openai_client(httpx2.ByteStream(body)) as client,
         pytest.raises(ProviderError) as error,
+        run_agent(client, make_agent_request()) as run,
     ):
-        seen.extend(run_agent(client, make_agent_request()))
+        seen.extend(run)
 
     # Then: the failure is a protocol error that keeps its cause and earlier output.
     assert error.value.category == "protocol"
@@ -195,8 +206,9 @@ def test_run_agent_normalizes_failure_finish_reasons(
     with (
         make_openai_client(httpx2.ByteStream(body)) as client,
         pytest.raises(ProviderError) as error,
+        run_agent(client, make_agent_request()) as run,
     ):
-        seen.extend(run_agent(client, make_agent_request()))
+        seen.extend(run)
 
     # Then: the reason has its normalized category without losing partial output.
     assert error.value.category == expected_category
@@ -229,8 +241,11 @@ def test_run_agent_preserves_event_types_and_provider_order() -> None:
     )
 
     # When: the agent consumes the interleaved provider stream.
-    with make_openai_client(httpx2.ByteStream(body)) as client:
-        events = list(run_agent(client, make_agent_request()))
+    with (
+        make_openai_client(httpx2.ByteStream(body)) as client,
+        run_agent(client, make_agent_request()) as run,
+    ):
+        events = list(run)
 
     # Then: unknown details are ignored; event types remain distinct and ordered.
     ordered = [
