@@ -1,7 +1,8 @@
 # Git
 
-Commit, review, and rebase rules. Read this before committing or rebasing. Commands that must not be run, and the rules to commit only when asked and to stage explicit paths, are in [AGENTS.md](../../AGENTS.md).
-
+- Commit only on request. Stage only explicit paths changed in the current session.
+- Stage or commit `plan/` only if the user explicitly asks.
+- Never use `git reset --hard`, `git checkout .`, `git clean -fd`, `git stash`, `git add .`, `git add -A`, `git commit --no-verify`, or a force-push.
 - Before committing, check `git status` and the staged diff. Confirm that only the intended files are staged.
 - Use this message pattern:
   - `ci:` for tests and CI changes.
@@ -10,7 +11,6 @@ Commit, review, and rebase rules. Read this before committing or rebasing. Comma
   - `docs:` for documentation.
   - `chore:` for maintenance.
 - For a component scope, use an established name when one exists. Otherwise choose a short lowercase name for the affected component and keep using it.
-- The description should focus on the intent, not the implementation details.
 - Do not add a `Co-authored-by` trailer for an AI tool unless the user asks.
 - Before committing, flag a critical issue: an unintended unhandled exception, a logical inconsistency, or a protocol or interface change without a matching implementation update. Do not inflate the review with style nits.
 
